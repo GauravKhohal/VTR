@@ -14,7 +14,9 @@
     "@gradio/client": "^2.3.0",
     "cors": "^2.8.6",
     "express": "^5.2.1",
-    "multer": "^2.2.0",
-    "pg": "^8.22.0"
+    "jsonwebtoken": "^9.0.3",
+    "pg": "^8.22.0",
+    "razorpay": "^2.9.8",
+    "twilio": "^6.0.2"
   }
 }

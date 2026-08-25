@@ -1,63 +1,33 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useApp } from '../context/AppContext';
-import { useOwner } from '../context/OwnerContext';
-import {
-  getProducts,
-  getReferencePhoto,
-  OCCASIONS,
-  GENDERS,
-  BRANDS,
-  TRIAL_ROOM_TOP_TYPES,
-  TRIAL_ROOM_BOTTOM_TYPES,
-  CLOTHING_TYPES_BY_GENDER,
-} from '../data/catalog';
-import type { ClothingType, Product } from '../types';
-import { useDraggableRect } from '../hooks/useDraggableRect';
-import TintBox from '../components/TintBox';
-import LiveTryOn, { type OverlayTopType } from '../components/LiveTryOn';
-import ProductChip from '../components/ProductChip';
+import { useAuth } from '../context/AuthContext';
+import { AuthRequiredError, InsufficientCreditsError } from '../lib/errors';
 import ZoomableImage from '../components/ZoomableImage';
-import RecoloredPhoto from '../components/RecoloredPhoto';
-import GarmentSwatch from '../components/GarmentSwatch';
 import { blobUrlToDataUrl, requestFashnTryOn } from '../ai/realTryOn';
 
 const BODY_SHAPES = ['Rectangle', 'Athletic', 'Oval', 'Triangle', 'Inverted Triangle'];
-const DEFAULT_TOP_RECT = { x: 21, y: 18, w: 58, h: 28 };
-const DEFAULT_BOTTOM_RECT = { x: 25, y: 50, w: 50, h: 38 };
 
-// A lehenga/saree is one complete outfit, not a "top" you pair with a bottom —
-// it needs the full-outfit AI path (CatVTON "overall"), not the upper-body
-// IDM-VTON chain, and there's no separate bottom to pick alongside it.
-function isFullOutfitType(type: ClothingType): boolean {
-  return type === 'Saree' || type === 'Lehenga';
+// VITE_API_BASE must be set at deploy time (Vite env vars are baked in at
+// build time, not read at runtime) — falls back to localhost for local dev.
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:5500';
+const DISPLAY_STORAGE_KEY = 'vtr-display-code';
+
+// Pushes a finished try-on result to a paired showroom TV (see
+// src/pages/Display.tsx). Best-effort: a TV being offline or unpaired must
+// never block or error the tablet's own UI, so failures are swallowed.
+function pushResultToDisplay(code: string, resultUrl: string) {
+  if (!resultUrl.startsWith(API_BASE)) return;
+  const resultPath = resultUrl.slice(API_BASE.length);
+  fetch(`${API_BASE}/api/display/${code}/push`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ resultPath }),
+  }).catch(() => {});
 }
 
-// Shown the moment a chip is clicked, before any try-on happens — a clear,
-// uncropped (object-contain) look at the actual item so the customer can
-// narrow down their choice rather than judging a 56px cropped chip thumbnail.
-function LookPreviewCard({ product, productImages }: { product: Product; productImages: Record<string, string> }) {
-  const photo = getReferencePhoto(product, productImages);
-  return (
-    <div className="flex-1 min-w-0">
-      <div className="w-full h-48 rounded-xl bg-white border border-slate-200 overflow-hidden flex items-center justify-center">
-        {photo ? (
-          photo.exact ? (
-            <img src={photo.url} alt={product.name} className="max-w-full max-h-full object-contain" />
-          ) : (
-            <RecoloredPhoto src={photo.url} alt={product.name} color={product.colorHex} fit="contain" maxHeightPx={192} />
-          )
-        ) : (
-          <GarmentSwatch type={product.type} colorHex={product.colorHex} />
-        )}
-      </div>
-      <p className="text-xs text-slate-600 mt-2 text-center truncate">{product.name}</p>
-      <p className="text-xs font-semibold text-indigo-700 text-center">₹{product.price.toLocaleString('en-IN')}</p>
-    </div>
-  );
+function resetDisplay(code: string) {
+  fetch(`${API_BASE}/api/display/${code}/reset`, { method: 'POST' }).catch(() => {});
 }
-
-const TOP_TYPES = TRIAL_ROOM_TOP_TYPES;
-const BOTTOM_TYPES = TRIAL_ROOM_BOTTOM_TYPES;
 
 type RealTryOnState =
   | { status: 'idle' }
@@ -65,205 +35,288 @@ type RealTryOnState =
   | { status: 'done'; resultUrl: string }
   | { status: 'error'; error: string };
 
+// One garment slot — used for both the top and bottom slots (and, when
+// isFullOutfit is on, relabeled to hold the single one-piece photo). Accepts
+// either a local file upload or a pasted image link (e.g. copied from an
+// Amazon/Myntra product page), so the customer isn't limited to photos
+// already sitting on their device.
+function GarmentUploadSlot({
+  label,
+  photo,
+  onUpload,
+  onLink,
+  onClear,
+}: {
+  label: string;
+  photo: string | null;
+  onUpload: (file: File) => void;
+  onLink: (url: string) => void;
+  onClear: () => void;
+}) {
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [linkMode, setLinkMode] = useState(false);
+  const [linkValue, setLinkValue] = useState('');
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [imgBroken, setImgBroken] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+
+  const handleUseLink = () => {
+    const trimmed = linkValue.trim();
+    if (!/^https?:\/\/.+/i.test(trimmed)) {
+      setLinkError('Enter a valid image link starting with http:// or https://');
+      return;
+    }
+    setLinkError(null);
+    setImgBroken(false);
+    onLink(trimmed);
+    setLinkMode(false);
+    setLinkValue('');
+  };
+
+  // Many product pages (blocked right-click, blob/canvas-rendered images,
+  // CDN hotlink protection) leave no usable image URL to paste. Drag-and-drop
+  // and clipboard paste (e.g. Win+Shift+S screenshot, then Ctrl+V here) work
+  // off the actual pixels instead, so they route through onUpload — same as
+  // a file picked from disk.
+  const acceptDroppedOrPastedFile = (file: File | null | undefined) => {
+    if (!file || !file.type.startsWith('image/')) return;
+    setImgBroken(false);
+    onUpload(file);
+  };
+
+  return (
+    <div
+      className={`p-4 rounded-2xl border bg-white transition-colors ${dragOver ? 'border-indigo-400 bg-indigo-50/50' : 'border-slate-200'}`}
+      tabIndex={0}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        acceptDroppedOrPastedFile(e.dataTransfer.files?.[0]);
+      }}
+      onPaste={(e) => {
+        const item = Array.from(e.clipboardData.items).find((i) => i.type.startsWith('image/'));
+        acceptDroppedOrPastedFile(item?.getAsFile());
+      }}
+    >
+      <p className="text-sm font-medium text-slate-700 mb-3">{label}</p>
+      <input
+        ref={fileRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          setImgBroken(false);
+          onUpload(file);
+        }}
+      />
+      {linkMode ? (
+        <div className="space-y-2">
+          <input
+            type="url"
+            autoFocus
+            value={linkValue}
+            onChange={(e) => setLinkValue(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && handleUseLink()}
+            placeholder="Paste an image link (Amazon, Myntra, etc.)"
+            className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+          />
+          <div className="flex gap-2">
+            <button
+              onClick={handleUseLink}
+              className="px-3 py-1.5 rounded-full bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700"
+            >
+              Use This Link
+            </button>
+            <button
+              onClick={() => {
+                setLinkMode(false);
+                setLinkError(null);
+              }}
+              className="px-3 py-1.5 rounded-full border border-slate-300 text-slate-600 text-xs font-medium hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+          </div>
+          {linkError && <p className="text-xs text-rose-600">{linkError}</p>}
+        </div>
+      ) : photo ? (
+        <div className="flex items-center gap-3">
+          {imgBroken ? (
+            <div className="w-20 h-20 shrink-0 rounded-lg border border-rose-200 bg-rose-50 flex items-center justify-center text-[10px] text-rose-500 text-center px-1">
+              Couldn't load image
+            </div>
+          ) : (
+            <img
+              src={photo}
+              alt={label}
+              onError={() => setImgBroken(true)}
+              className="w-20 h-20 shrink-0 object-cover rounded-lg border border-slate-200"
+            />
+          )}
+          <div className="flex flex-col gap-1.5">
+            <button onClick={() => fileRef.current?.click()} className="text-xs text-indigo-600 font-medium hover:underline text-left">
+              Upload a Different Photo
+            </button>
+            <button onClick={() => setLinkMode(true)} className="text-xs text-indigo-600 font-medium hover:underline text-left">
+              Paste a Different Link
+            </button>
+            <button onClick={onClear} className="text-xs text-slate-400 hover:text-rose-600 text-left">
+              Remove
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex gap-3 flex-wrap">
+          <button
+            onClick={() => fileRef.current?.click()}
+            className="px-4 py-2 rounded-full border border-indigo-300 text-indigo-700 text-sm font-medium hover:bg-indigo-50"
+          >
+            Upload Photo
+          </button>
+          <button
+            onClick={() => setLinkMode(true)}
+            className="px-4 py-2 rounded-full border border-indigo-300 text-indigo-700 text-sm font-medium hover:bg-indigo-50"
+          >
+            🔗 Paste a Link
+          </button>
+          <p className="basis-full text-[11px] text-slate-400 mt-1">
+            No image link? Drag a photo in, or click here and press Ctrl+V to paste a screenshot.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Uploaded files become blob: URLs — browser-local, so they must be read and
+// converted to a data URL before sending. A pasted link is already a plain
+// http(s) URL that Fashn.ai's own servers can fetch directly, so it's sent
+// through as-is — this also sidesteps CORS, since our browser never needs to
+// fetch a third-party site's image itself (most e-commerce CDNs block that).
+function toGarmentPayload(photo: string): Promise<string> {
+  return photo.startsWith('blob:') || photo.startsWith('data:') ? blobUrlToDataUrl(photo) : Promise.resolve(photo);
+}
+
 export default function TrialRoomPage() {
-  const {
-    selection,
-    setOccasion,
-    setGender,
-    toggleBrand,
-    clearBrands,
-    lastUploadedSelfie,
-    setLastUploadedSelfie,
-    addToCart,
-    pendingTryOn,
-    setPendingTryOn,
-  } = useApp();
-  const [filtersOpen, setFiltersOpen] = useState(false);
-  const { productImages } = useOwner();
+  const { lastUploadedSelfie, setLastUploadedSelfie } = useApp();
+  const { isAuthenticated, creditsRemaining, openLoginModal, openBuyCreditsModal, refreshCredits } = useAuth();
   const fileRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const photoFrameRef = useRef<HTMLDivElement>(null);
 
   const [analyzing, setAnalyzing] = useState(false);
   const [bodyShape, setBodyShape] = useState<string | null>(null);
   const [estimatedSize, setEstimatedSize] = useState<string | null>(null);
-  const [topProduct, setTopProduct] = useState<Product | null>(null);
-  const [bottomProduct, setBottomProduct] = useState<Product | null>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [topTypeFilter, setTopTypeFilter] = useState<ClothingType>('Shirt');
-  const [bottomTypeFilter, setBottomTypeFilter] = useState<ClothingType>('Jeans');
   const [realTryOn, setRealTryOn] = useState<RealTryOnState>({ status: 'idle' });
-  const [mode, setMode] = useState<'live' | 'static'>('live');
-  // A frame captured from Live Preview already has the garment baked into the
-  // pixels — the manual drag-box tool below is only needed (and only sensible)
-  // for a plain uploaded/camera photo that has no overlay applied yet.
-  const [selfieSource, setSelfieSource] = useState<'upload' | 'live-capture' | null>(null);
+  const [displayCode, setDisplayCode] = useState(() => localStorage.getItem(DISPLAY_STORAGE_KEY) || '');
+  const [editingDisplayCode, setEditingDisplayCode] = useState(false);
+  const [displayCodeDraft, setDisplayCodeDraft] = useState('');
 
-  const topBox = useDraggableRect(DEFAULT_TOP_RECT, photoFrameRef);
-  const bottomBox = useDraggableRect(DEFAULT_BOTTOM_RECT, photoFrameRef);
-
-  // Pick up whatever was queued by Catalog's "Try On" button or AI Stylist's
-  // "Try This Look" — otherwise Trial Room has no link to anything chosen elsewhere.
-  useEffect(() => {
-    if (!pendingTryOn) return;
-    if (pendingTryOn.top) {
-      setTopTypeFilter(pendingTryOn.top.type);
-      setTopProduct(pendingTryOn.top);
-    }
-    if (pendingTryOn.bottom) {
-      setBottomTypeFilter(pendingTryOn.bottom.type);
-      setBottomProduct(pendingTryOn.bottom);
-    }
-    setPendingTryOn(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Don't show type pills the selected gender doesn't actually carry (e.g. "Shirt"/
-  // "Blazer" for Female, "Saree"/"Lehenga" for Male, "Trousers"/"Blazer" for Kids) —
-  // fall back to the full list when no gender is selected yet.
-  const availableTopTypes = useMemo(() => {
-    if (!selection.gender) return TOP_TYPES;
-    const allowed = CLOTHING_TYPES_BY_GENDER[selection.gender];
-    const filtered = TOP_TYPES.filter((t) => allowed.includes(t));
-    return filtered.length > 0 ? filtered : TOP_TYPES;
-  }, [selection.gender]);
-  const availableBottomTypes = useMemo(() => {
-    if (!selection.gender) return BOTTOM_TYPES;
-    const allowed = CLOTHING_TYPES_BY_GENDER[selection.gender];
-    const filtered = BOTTOM_TYPES.filter((t) => allowed.includes(t));
-    return filtered.length > 0 ? filtered : BOTTOM_TYPES;
-  }, [selection.gender]);
-
-  // If switching gender makes the current type pill invalid (e.g. was on "Shirt",
-  // switched to Female), jump to the first type that gender actually has instead
-  // of silently keeping a filter that matches nothing.
-  useEffect(() => {
-    if (!availableTopTypes.includes(topTypeFilter)) {
-      setTopTypeFilter(availableTopTypes[0]);
-      setTopProduct(null);
-    }
-    if (!availableBottomTypes.includes(bottomTypeFilter)) {
-      setBottomTypeFilter(availableBottomTypes[0]);
-      setBottomProduct(null);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [availableTopTypes, availableBottomTypes]);
-
-  // Live Preview only knows how to draw vector silhouettes for Shirt/T-Shirt/
-  // Kurta/Blazer — a Saree or Lehenga's drape can't be approximated that way,
-  // so route those straight to the real-photo "Try AI" path instead of
-  // silently drawing a shirt-shaped outline over them.
-  const liveUnsupported = topTypeFilter === 'Saree' || topTypeFilter === 'Lehenga';
-  useEffect(() => {
-    if (liveUnsupported && mode === 'live') {
-      stopCamera();
-      setMode('static');
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveUnsupported]);
-
-  // Excludes Saree/Lehenga catalog picks — those are handled by fullOutfitPhoto
-  // below instead, so the two paths stay mutually exclusive rather than both
-  // firing (which is exactly how the old broken split-top result happened).
-  const topPhoto = topProduct && !isFullOutfitType(topProduct.type) ? productImages[topProduct.id] : undefined;
-  const bottomPhoto = bottomProduct ? productImages[bottomProduct.id] : undefined;
-  // A full outfit comes from the catalog (Saree/Lehenga product) — bypasses
-  // the top/bottom slots entirely.
-  const fullOutfitPhoto = topProduct && isFullOutfitType(topProduct.type) ? productImages[topProduct.id] : undefined;
-  // Drives hiding the (irrelevant) Bottoms picker and simplifying the
-  // "Your selection" preview to a single card when a one-piece outfit is active.
-  const fullOutfitActive = Boolean(topProduct && isFullOutfitType(topProduct.type));
+  // What the customer already bought, as photos — no catalog involved. When
+  // isFullOutfit is on, the "top" slot holds the single one-piece photo and
+  // the bottom slot is hidden/irrelevant.
+  const [topGarmentPhoto, setTopGarmentPhoto] = useState<string | null>(null);
+  const [bottomGarmentPhoto, setBottomGarmentPhoto] = useState<string | null>(null);
+  const [isFullOutfit, setIsFullOutfit] = useState(false);
 
   useEffect(() => {
     setRealTryOn({ status: 'idle' });
-  }, [topProduct, bottomProduct, lastUploadedSelfie]);
+  }, [topGarmentPhoto, bottomGarmentPhoto, isFullOutfit, lastUploadedSelfie]);
 
-  // Maps our ClothingType to Fashn.ai's explicit category parameter, which
-  // tells the model exactly what body region to target — solving the "shirt
-  // applied but jeans ignored" bug that happened with the old IDM-VTON model
-  // (upper-body only, couldn't handle bottoms at all).
-  function fashnCategory(type: string): 'tops' | 'bottoms' | 'one-pieces' | 'auto' {
-    if (['Jeans', 'Trousers'].includes(type)) return 'bottoms';
-    if (['Saree', 'Lehenga'].includes(type)) return 'one-pieces';
-    return 'tops'; // Shirt, T-Shirt, Kurta, Blazer, Suit, and custom types
-  }
+  const handleTopUpload = (file: File) => setTopGarmentPhoto(URL.createObjectURL(file));
+  const handleBottomUpload = (file: File) => setBottomGarmentPhoto(URL.createObjectURL(file));
+  const handleTopLink = (url: string) => setTopGarmentPhoto(url);
+  const handleBottomLink = (url: string) => setBottomGarmentPhoto(url);
 
   const handleRealTryOn = async () => {
-    if (!lastUploadedSelfie || (!topPhoto && !bottomPhoto && !fullOutfitPhoto)) return;
+    if (!lastUploadedSelfie || (!topGarmentPhoto && !bottomGarmentPhoto)) return;
+
+    // Client-side pre-checks are UX responsiveness only (avoid a pointless
+    // round trip) — the server's requireAuth/requireCredit guards on
+    // /api/tryon-fashn are the real enforcement, since this is trivially
+    // bypassable from the client.
+    if (!isAuthenticated) {
+      openLoginModal();
+      return;
+    }
+    const creditsNeeded = !isFullOutfit && topGarmentPhoto && bottomGarmentPhoto ? 2 : 1;
+    if (creditsRemaining < creditsNeeded) {
+      openBuyCreditsModal();
+      return;
+    }
+
     try {
       let currentPerson = await blobUrlToDataUrl(lastUploadedSelfie);
 
-      if (fullOutfitPhoto) {
-        // Saree/Lehenga: single-pass with "one-pieces" category so Fashn.ai
-        // applies the full outfit in one generation (no top+bottom split).
+      if (isFullOutfit) {
+        // One-piece (saree/dress/jumpsuit): single-pass with "one-pieces"
+        // category so Fashn.ai applies the full outfit in one generation.
         setRealTryOn({ status: 'loading', step: 'Generating full-outfit try-on via Fashn.ai...' });
-        currentPerson = await requestFashnTryOn(currentPerson, fullOutfitPhoto, 'one-pieces');
+        const garmentPayload = await toGarmentPayload(topGarmentPhoto!);
+        currentPerson = await requestFashnTryOn(currentPerson, garmentPayload, 'one-pieces');
+        refreshCredits();
       } else {
-        if (topPhoto) {
-          setRealTryOn({ status: 'loading', step: bottomPhoto ? 'Step 1 of 2: applying top...' : 'Generating try-on via Fashn.ai...' });
-          currentPerson = await requestFashnTryOn(currentPerson, topPhoto, fashnCategory(topProduct?.type ?? ''));
+        if (topGarmentPhoto) {
+          setRealTryOn({ status: 'loading', step: bottomGarmentPhoto ? 'Step 1 of 2: applying top...' : 'Generating try-on via Fashn.ai...' });
+          const garmentPayload = await toGarmentPayload(topGarmentPhoto);
+          currentPerson = await requestFashnTryOn(currentPerson, garmentPayload, 'tops');
+          refreshCredits();
         }
-        if (bottomPhoto) {
-          setRealTryOn({ status: 'loading', step: topPhoto ? 'Step 2 of 2: applying bottom...' : 'Generating try-on via Fashn.ai...' });
-          currentPerson = await requestFashnTryOn(currentPerson, bottomPhoto, 'bottoms');
+        if (bottomGarmentPhoto) {
+          try {
+            setRealTryOn({ status: 'loading', step: topGarmentPhoto ? 'Step 2 of 2: applying bottom...' : 'Generating try-on via Fashn.ai...' });
+            const garmentPayload = await toGarmentPayload(bottomGarmentPhoto);
+            currentPerson = await requestFashnTryOn(currentPerson, garmentPayload, 'bottoms');
+            refreshCredits();
+          } catch (err) {
+            // Top already succeeded (and was billed) before the bottom step
+            // ran out of credits — show that partial result instead of
+            // discarding it, and prompt to finish rather than showing a
+            // generic error.
+            if (err instanceof InsufficientCreditsError && topGarmentPhoto) {
+              setRealTryOn({ status: 'done', resultUrl: currentPerson });
+              if (displayCode) pushResultToDisplay(displayCode, currentPerson);
+              openBuyCreditsModal();
+              return;
+            }
+            throw err;
+          }
         }
       }
 
       setRealTryOn({ status: 'done', resultUrl: currentPerson });
+      if (displayCode) pushResultToDisplay(displayCode, currentPerson);
     } catch (err) {
+      if (err instanceof AuthRequiredError) {
+        openLoginModal();
+        setRealTryOn({ status: 'idle' });
+        return;
+      }
+      if (err instanceof InsufficientCreditsError) {
+        openBuyCreditsModal();
+        setRealTryOn({ status: 'idle' });
+        return;
+      }
       setRealTryOn({ status: 'error', error: err instanceof Error ? err.message : 'Something went wrong.' });
     }
   };
 
-  // Trial Room can optionally narrow by Occasion/Brand (via the filter panel
-  // below), but never lets that silently hide everything — a Wedding occasion
-  // hiding all Shirts with no obvious way to undo it here was a real bug. If the
-  // narrowed query comes up empty, fall back to the unnarrowed list and say so.
-  const topOptionsNarrowed = useMemo(
-    () =>
-      getProducts({
-        occasion: selection.occasion,
-        gender: selection.gender,
-        types: [topTypeFilter],
-        brands: selection.brands,
-      }).slice(0, 8),
-    [selection, topTypeFilter]
-  );
-  const topOptionsAll = useMemo(
-    () => getProducts({ gender: selection.gender, types: [topTypeFilter] }).slice(0, 8),
-    [selection.gender, topTypeFilter]
-  );
-  const topOptions = topOptionsNarrowed.length > 0 ? topOptionsNarrowed : topOptionsAll;
-  const topOptionsWereNarrowedAway = topOptionsNarrowed.length === 0 && topOptionsAll.length > 0;
-
-  const bottomOptionsNarrowed = useMemo(
-    () =>
-      getProducts({
-        occasion: selection.occasion,
-        gender: selection.gender,
-        types: [bottomTypeFilter],
-        brands: selection.brands,
-      }).slice(0, 8),
-    [selection, bottomTypeFilter]
-  );
-  const bottomOptionsAll = useMemo(
-    () => getProducts({ gender: selection.gender, types: [bottomTypeFilter] }).slice(0, 8),
-    [selection.gender, bottomTypeFilter]
-  );
-  const bottomOptions = bottomOptionsNarrowed.length > 0 ? bottomOptionsNarrowed : bottomOptionsAll;
-  const bottomOptionsWereNarrowedAway = bottomOptionsNarrowed.length === 0 && bottomOptionsAll.length > 0;
-
-  const processSelfie = (url: string, sizeSeed: number, source: 'upload' | 'live-capture') => {
+  const processSelfie = (url: string, sizeSeed: number) => {
+    if (displayCode) resetDisplay(displayCode);
     setLastUploadedSelfie(url);
-    setSelfieSource(source);
     setAnalyzing(true);
     setBodyShape(null);
     setEstimatedSize(null);
-    topBox.reset();
-    bottomBox.reset();
 
     setTimeout(() => {
       setBodyShape(BODY_SHAPES[sizeSeed % BODY_SHAPES.length]);
@@ -273,7 +326,7 @@ export default function TrialRoomPage() {
   };
 
   const handleUpload = (file: File) => {
-    processSelfie(URL.createObjectURL(file), file.size, 'upload');
+    processSelfie(URL.createObjectURL(file), file.size);
   };
 
   const stopCamera = () => {
@@ -341,175 +394,20 @@ export default function TrialRoomPage() {
 
     const dataUrl = canvas.toDataURL('image/png');
     stopCamera();
-    processSelfie(dataUrl, dataUrl.length, 'upload');
+    processSelfie(dataUrl, dataUrl.length);
   };
 
   return (
     <div className="max-w-5xl mx-auto px-4 py-10">
       <h1 className="text-2xl font-bold text-slate-900">Virtual Trial Room</h1>
-      <p className="text-slate-500 mt-1">Upload a selfie or use your camera, then try outfits virtually — no changing rooms needed.</p>
-
-      <div className="mt-5 border border-slate-200 rounded-2xl bg-white">
-        <button
-          onClick={() => setFiltersOpen((o) => !o)}
-          className="w-full flex items-center justify-between px-4 py-3 text-sm font-medium text-slate-700"
-        >
-          <span>
-            🎯 Occasion, Style &amp; Brand
-            <span className="text-slate-400 font-normal ml-2">
-              {[selection.occasion, selection.gender, selection.brands.length > 0 ? `${selection.brands.length} brand(s)` : null]
-                .filter(Boolean)
-                .join(' · ') || 'Any — click to narrow down options'}
-            </span>
-          </span>
-          <span className="text-slate-400">{filtersOpen ? '▲' : '▼'}</span>
-        </button>
-        {filtersOpen && (
-          <div className="px-4 pb-4 space-y-4 border-t border-slate-100 pt-4">
-            <div>
-              <p className="text-xs font-semibold text-slate-500 mb-2">Occasion</p>
-              <div className="flex gap-2 flex-wrap">
-                <button
-                  onClick={() => setOccasion(null)}
-                  className={`text-xs px-3 py-1 rounded-full border font-medium ${
-                    !selection.occasion ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-slate-300 text-slate-600'
-                  }`}
-                >
-                  Any
-                </button>
-                {OCCASIONS.map((o) => (
-                  <button
-                    key={o}
-                    onClick={() => setOccasion(o)}
-                    className={`text-xs px-3 py-1 rounded-full border font-medium ${
-                      selection.occasion === o ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-slate-300 text-slate-600'
-                    }`}
-                  >
-                    {o}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div>
-              <p className="text-xs font-semibold text-slate-500 mb-2">Gender</p>
-              <div className="flex gap-2 flex-wrap">
-                {GENDERS.map((g) => (
-                  <button
-                    key={g}
-                    onClick={() => setGender(g)}
-                    className={`text-xs px-3 py-1 rounded-full border font-medium ${
-                      selection.gender === g ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-slate-300 text-slate-600'
-                    }`}
-                  >
-                    {g}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div>
-              <p className="text-xs font-semibold text-slate-500 mb-2">Brands</p>
-              <div className="flex gap-2 flex-wrap">
-                <button
-                  onClick={clearBrands}
-                  title="No specific brand preference — includes local brands or anything not listed here"
-                  className={`text-xs px-3 py-1 rounded-full border font-medium ${
-                    selection.brands.length === 0 ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-slate-300 text-slate-600'
-                  }`}
-                >
-                  Any
-                </button>
-                {BRANDS.map((b) => (
-                  <button
-                    key={b.name}
-                    onClick={() => toggleBrand(b.name)}
-                    className={`text-xs px-3 py-1 rounded-full border font-medium ${
-                      selection.brands.includes(b.name) ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-slate-300 text-slate-600'
-                    }`}
-                  >
-                    {b.name}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <p className="text-[11px] text-slate-400">
-              These narrow the color options below when there's a match — if a combination has nothing available, all
-              options are shown instead rather than leaving you with an empty list.
-            </p>
-            <button
-              onClick={() => setFiltersOpen(false)}
-              className="w-full text-sm font-semibold bg-indigo-600 text-white rounded-lg py-2 hover:bg-indigo-700"
-            >
-              Apply &amp; Continue
-            </button>
-          </div>
-        )}
-      </div>
+      <p className="text-slate-500 mt-1">
+        Already bought something online? Upload a selfie and a photo of the item — see how it looks on you before it
+        arrives, no changing rooms needed.
+      </p>
 
       <div className="grid md:grid-cols-2 gap-8 mt-8">
         <div>
-          <div className="flex gap-2 mb-4">
-            <button
-              onClick={() => !liveUnsupported && setMode('live')}
-              disabled={liveUnsupported}
-              title={liveUnsupported ? 'Live Preview can\'t draw a Saree/Lehenga drape yet — use Try AI for a real photo result.' : undefined}
-              className={`flex-1 px-4 py-2 rounded-full text-sm font-medium ${
-                liveUnsupported
-                  ? 'border border-slate-200 text-slate-300 cursor-not-allowed'
-                  : mode === 'live'
-                    ? 'bg-indigo-600 text-white'
-                    : 'border border-slate-300 text-slate-600'
-              }`}
-            >
-              🔴 Live Preview
-            </button>
-            <button
-              onClick={() => {
-                stopCamera();
-                setMode('static');
-              }}
-              className={`flex-1 px-4 py-2 rounded-full text-sm font-medium ${
-                mode === 'static' ? 'bg-indigo-600 text-white' : 'border border-slate-300 text-slate-600'
-              }`}
-            >
-              ✨ Try AI
-            </button>
-          </div>
-          {liveUnsupported && (
-            <p className="text-[11px] text-amber-600 -mt-2 mb-4">
-              Live Preview can only sketch Shirt/T-Shirt/Kurta/Blazer shapes — for a Saree or Lehenga, use{' '}
-              <strong>✨ Try AI</strong> for a real photo result instead.
-            </p>
-          )}
-
-          {mode === 'live' ? (
-            <LiveTryOn
-              topItem={topProduct ? { color: topProduct.colorHex, imageUrl: topPhoto, type: topProduct.type as OverlayTopType } : null}
-              bottomItem={bottomProduct ? { color: bottomProduct.colorHex, imageUrl: bottomPhoto } : null}
-              onCapture={(dataUrl) => {
-                processSelfie(dataUrl, dataUrl.length, 'live-capture');
-                setMode('static');
-              }}
-            />
-          ) : (
-            <>
-          {lastUploadedSelfie && !cameraOpen && (
-            <div className="mb-3 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
-              {selfieSource === 'live-capture' ? (
-                <>
-                  📷 This is a <strong>snapshot from Live Preview</strong> — your look is already baked into the
-                  photo, no dragging needed. Click <strong>"🔴 Live Preview"</strong> above to keep browsing live.
-                </>
-              ) : (
-                <>
-                  📷 You're viewing a <strong>captured snapshot</strong>, not the live camera. Items here must be
-                  dragged into place manually. Click <strong>"🔴 Live Preview"</strong> above to go back to the
-                  automatic live view.
-                </>
-              )}
-            </div>
-          )}
           <div
-            ref={photoFrameRef}
             className="relative aspect-[3/4] rounded-2xl overflow-hidden bg-slate-100 border border-slate-200 flex items-center justify-center"
           >
             {cameraOpen ? (
@@ -523,22 +421,6 @@ export default function TrialRoomPage() {
             ) : lastUploadedSelfie ? (
               <>
                 <img src={lastUploadedSelfie} alt="Your selfie" className="w-full h-full object-cover pointer-events-none" />
-                {selfieSource === 'upload' && topProduct && (
-                  <TintBox
-                    rect={topBox.rect}
-                    color={topProduct.colorHex}
-                    onMovePointerDown={topBox.onMoveHandlePointerDown}
-                    onResizePointerDown={topBox.onResizeHandlePointerDown}
-                  />
-                )}
-                {selfieSource === 'upload' && bottomProduct && (
-                  <TintBox
-                    rect={bottomBox.rect}
-                    color={bottomProduct.colorHex}
-                    onMovePointerDown={bottomBox.onMoveHandlePointerDown}
-                    onResizePointerDown={bottomBox.onResizeHandlePointerDown}
-                  />
-                )}
                 {analyzing && (
                   <div className="absolute inset-0 bg-black/50 flex items-center justify-center text-white text-sm font-medium">
                     Analyzing body shape & size...
@@ -547,7 +429,7 @@ export default function TrialRoomPage() {
               </>
             ) : (
               <div className="flex flex-col items-center gap-3 px-6 text-center">
-                <p className="text-slate-500 text-sm font-medium">Try AI on a photo of yourself</p>
+                <p className="text-slate-500 text-sm font-medium">Upload or take a selfie to get started</p>
                 <div className="flex gap-3">
                   <button
                     onClick={startCamera}
@@ -566,21 +448,6 @@ export default function TrialRoomPage() {
             )}
           </div>
           <canvas ref={canvasRef} className="hidden" />
-
-          {selfieSource === 'upload' && lastUploadedSelfie && !cameraOpen && (topProduct || bottomProduct) && (
-            <div className="flex items-center justify-between mt-2">
-              <p className="text-xs text-slate-500">Drag a color box onto your body; drag its corner dot to resize.</p>
-              <button
-                onClick={() => {
-                  topBox.reset();
-                  bottomBox.reset();
-                }}
-                className="text-xs text-indigo-600 font-medium hover:underline shrink-0 ml-2"
-              >
-                Reset Position
-              </button>
-            </div>
-          )}
 
           <input
             ref={fileRef}
@@ -624,16 +491,14 @@ export default function TrialRoomPage() {
               <p>✔ Estimated size: <strong>{estimatedSize}</strong></p>
             </div>
           )}
-            </>
-          )}
 
-          {lastUploadedSelfie && !cameraOpen && (topPhoto || bottomPhoto || fullOutfitPhoto) && (
+          {lastUploadedSelfie && !cameraOpen && (topGarmentPhoto || bottomGarmentPhoto) && (
             <div className="mt-4 p-4 rounded-xl border border-indigo-200 bg-indigo-50">
               <p className="text-sm font-semibold text-indigo-800 mb-1">✨ Real AI Try-On available</p>
               <p className="text-xs text-indigo-600 mb-3">
-                {fullOutfitPhoto
+                {isFullOutfit
                   ? 'Generate a photorealistic preview wearing this full outfit via Fashn.ai (~10-15s).'
-                  : topPhoto && bottomPhoto
+                  : topGarmentPhoto && bottomGarmentPhoto
                     ? 'Generate a photorealistic preview wearing both items via Fashn.ai (2 steps, ~20-30s total).'
                     : 'Generate a photorealistic preview wearing this item via Fashn.ai (~10-15s).'}
               </p>
@@ -654,140 +519,94 @@ export default function TrialRoomPage() {
               <ZoomableImage src={realTryOn.resultUrl} alt="AI try-on result" />
             </div>
           )}
+
+          <div className="mt-4 p-3 rounded-xl border border-slate-200 bg-slate-50 text-xs">
+            {editingDisplayCode ? (
+              <form
+                className="flex items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = displayCodeDraft.trim().toUpperCase();
+                  if (trimmed) localStorage.setItem(DISPLAY_STORAGE_KEY, trimmed);
+                  else localStorage.removeItem(DISPLAY_STORAGE_KEY);
+                  setDisplayCode(trimmed);
+                  setEditingDisplayCode(false);
+                }}
+              >
+                <span className="text-slate-500 shrink-0">🖥️ TV code:</span>
+                <input
+                  autoFocus
+                  value={displayCodeDraft}
+                  onChange={(e) => setDisplayCodeDraft(e.target.value)}
+                  placeholder="Code shown on the TV"
+                  className="flex-1 min-w-0 px-2 py-1 rounded-lg border border-slate-300 font-mono uppercase"
+                />
+                <button type="submit" className="text-indigo-600 font-medium hover:underline shrink-0">
+                  Save
+                </button>
+                <button type="button" onClick={() => setEditingDisplayCode(false)} className="text-slate-400 hover:text-slate-600 shrink-0">
+                  Cancel
+                </button>
+              </form>
+            ) : (
+              <div className="flex items-center gap-2">
+                <span className="text-slate-500">
+                  {displayCode ? (
+                    <>🖥️ Showroom TV connected: <strong className="font-mono">{displayCode}</strong></>
+                  ) : (
+                    'Not connected to a showroom TV'
+                  )}
+                </span>
+                <button
+                  onClick={() => {
+                    setDisplayCodeDraft(displayCode);
+                    setEditingDisplayCode(true);
+                  }}
+                  className="text-indigo-600 font-medium hover:underline ml-auto shrink-0"
+                >
+                  {displayCode ? 'Change' : 'Connect'}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
         <div>
-          {(topProduct || bottomProduct) && (
-            <div className="mb-6 p-4 rounded-2xl border border-indigo-100 bg-indigo-50/60">
-              <p className="text-xs font-semibold text-indigo-700 mb-3">
-                👀 Your selection — see the actual look before trying it on
-              </p>
-              {fullOutfitActive && (
-                <p className="text-[11px] text-indigo-500 -mt-1 mb-3">
-                  A full outfit is worn as one piece — no separate top/bottom needed.
-                </p>
-              )}
-              <div className="flex gap-4">
-                {fullOutfitActive
-                  ? topProduct && <LookPreviewCard product={topProduct} productImages={productImages} />
-                  : (
-                    <>
-                      {topProduct && <LookPreviewCard product={topProduct} productImages={productImages} />}
-                      {bottomProduct && <LookPreviewCard product={bottomProduct} productImages={productImages} />}
-                    </>
-                  )}
-              </div>
-            </div>
-          )}
+          <h2 className="font-semibold text-slate-700 mb-2">What did you buy?</h2>
+          <label className="flex items-center gap-2 text-sm text-slate-600 mb-4">
+            <input
+              type="checkbox"
+              checked={isFullOutfit}
+              onChange={(e) => {
+                setIsFullOutfit(e.target.checked);
+                if (e.target.checked) setBottomGarmentPhoto(null);
+              }}
+            />
+            This is a one-piece outfit (saree, dress, jumpsuit...)
+          </label>
 
-          <h2 className="font-semibold text-slate-700 mb-2">Try Different Tops</h2>
-          <div className="flex gap-2 flex-wrap mb-2">
-            {availableTopTypes.map((t) => (
-              <button
-                key={t}
-                onClick={() => {
-                  setTopTypeFilter(t);
-                  // switching the garment type should drop the old selection — otherwise
-                  // a previously-picked Shirt silently keeps rendering under the Kurta filter
-                  setTopProduct(null);
-                }}
-                className={`text-xs px-3 py-1 rounded-full border font-medium ${
-                  topTypeFilter === t ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-slate-300 text-slate-600'
-                }`}
-              >
-                {t}
-              </button>
-            ))}
-          </div>
-          <div className="flex gap-3 flex-wrap mb-6">
-            {topOptions.map((p) => (
-              <ProductChip
-                key={p.id}
-                product={p}
-                selected={topProduct?.id === p.id}
-                photo={getReferencePhoto(p, productImages)}
-                onClick={() => {
-                  setTopProduct(p);
-                  // A Saree/Lehenga is worn as a complete outfit — drop any
-                  // separately-chosen bottom rather than leaving stale state
-                  // that the Bottoms picker (hidden in this case) can't clear.
-                  if (isFullOutfitType(p.type)) {
-                    setBottomProduct(null);
-                  }
-                }}
+          <div className="space-y-4">
+            <GarmentUploadSlot
+              label={isFullOutfit ? 'Full outfit photo' : 'Top / upper wear'}
+              photo={topGarmentPhoto}
+              onUpload={handleTopUpload}
+              onLink={handleTopLink}
+              onClear={() => setTopGarmentPhoto(null)}
+            />
+            {!isFullOutfit && (
+              <GarmentUploadSlot
+                label="Bottom / lower wear"
+                photo={bottomGarmentPhoto}
+                onUpload={handleBottomUpload}
+                onLink={handleBottomLink}
+                onClear={() => setBottomGarmentPhoto(null)}
               />
-            ))}
-            {topOptions.length === 0 && <p className="text-xs text-slate-400">No {topTypeFilter} options match your filters.</p>}
+            )}
           </div>
-          {topOptionsWereNarrowedAway && (
-            <p className="text-[11px] text-amber-600 -mt-4 mb-4">
-              No {topTypeFilter} matched your Occasion/Brand filters — showing all {topTypeFilter} colors instead.
-            </p>
-          )}
-
-          {fullOutfitActive ? (
-            <p className="text-xs text-slate-400 mb-6">
-              {topProduct?.name ?? 'This'} is a full outfit worn as one piece — no separate bottom needed.
-            </p>
-          ) : (
-            <>
-              <h2 className="font-semibold text-slate-700 mb-2">Try Different Bottoms</h2>
-              <div className="flex gap-2 flex-wrap mb-2">
-                {availableBottomTypes.map((t) => (
-                  <button
-                    key={t}
-                    onClick={() => {
-                      setBottomTypeFilter(t);
-                      setBottomProduct(null);
-                    }}
-                    className={`text-xs px-3 py-1 rounded-full border font-medium ${
-                      bottomTypeFilter === t ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-slate-300 text-slate-600'
-                    }`}
-                  >
-                    {t}
-                  </button>
-                ))}
-              </div>
-              <div className="flex gap-3 flex-wrap mb-6">
-                {bottomOptions.map((p) => (
-                  <ProductChip
-                    key={p.id}
-                    product={p}
-                    selected={bottomProduct?.id === p.id}
-                    photo={getReferencePhoto(p, productImages)}
-                    onClick={() => setBottomProduct(p)}
-                  />
-                ))}
-                {bottomOptions.length === 0 && <p className="text-xs text-slate-400">No {bottomTypeFilter} options match your filters.</p>}
-              </div>
-              {bottomOptionsWereNarrowedAway && (
-                <p className="text-[11px] text-amber-600 -mt-4 mb-4">
-                  No {bottomTypeFilter} matched your Occasion/Brand filters — showing all {bottomTypeFilter} colors instead.
-                </p>
-              )}
-            </>
-          )}
-
-          {(topProduct || bottomProduct) && (
-            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-sm">
-              <p className="font-medium text-slate-700 mb-2">Current combination:</p>
-              {topProduct && <p className="text-slate-600">• {topProduct.name} — ₹{topProduct.price.toLocaleString('en-IN')}</p>}
-              {bottomProduct && <p className="text-slate-600">• {bottomProduct.name} — ₹{bottomProduct.price.toLocaleString('en-IN')}</p>}
-              <button
-                onClick={() => {
-                  if (topProduct) addToCart(topProduct, topProduct.sizes[1], 1);
-                  if (bottomProduct) addToCart(bottomProduct, bottomProduct.sizes[1], 1);
-                }}
-                className="mt-3 px-4 py-1.5 rounded-full bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700"
-              >
-                Add Combination to Cart
-              </button>
-            </div>
-          )}
 
           <p className="text-xs text-slate-400 mt-4">
-            Note: this is a simulated try-on preview (a draggable color overlay), not photo-realistic garment
-            fitting — drag the colored boxes onto your photo to line them up with your actual shirt/pants area.
+            Upload a photo, or paste a direct image link from Amazon, Myntra, or any other store — on the product's
+            photo, right-click and choose "Copy image address" (or "Copy image link" on mobile), then paste it here.
           </p>
         </div>
       </div>

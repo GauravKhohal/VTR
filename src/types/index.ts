@@ -44,36 +44,7 @@ export interface OutfitLook {
   blurb: string;
 }
 
-export interface Offer {
-  id: string;
-  title: string;
-  description: string;
-  type: 'percent' | 'flat' | 'bundle';
-  value: number;
-  appliesTo?: ClothingType[];
-  minItems?: number;
-}
-
-export interface CartItem {
-  product: Product;
-  size: string;
-  quantity: number;
-}
-
-export interface StoreVisitBooking {
-  id: string;
-  date: string;
-  time: string;
-  reservedItems: Product[];
-  customerName: string;
+export interface AuthUser {
   phone: string;
-  createdAt: string;
-}
-
-export interface SelectionState {
-  occasion: Occasion | null;
-  gender: Gender | null;
-  clothingTypes: ClothingType[];
-  brands: Brand[];
-  budget: number;
+  creditsRemaining: number;
 }

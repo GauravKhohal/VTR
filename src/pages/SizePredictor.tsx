@@ -1,5 +1,4 @@
 import { useRef, useState } from 'react';
-import { useApp } from '../context/AppContext';
 import { predictSize, refineSizeWithMeasurement, type SizePrediction } from '../ai/sizePredictor';
 import { measureBodyFromImage } from '../ai/bodyMeasurement';
 import { recommendJeansSizes, recommendShirtSize } from '../ai/garmentSizeMatcher';
@@ -11,7 +10,6 @@ import {
 } from '../data/sizeCharts';
 
 export default function SizePredictorPage() {
-  const { selection } = useApp();
   const [height, setHeight] = useState(170);
   const [weight, setWeight] = useState(65);
   const [result, setResult] = useState<SizePrediction | null>(null);
@@ -32,7 +30,7 @@ export default function SizePredictorPage() {
   };
 
   const handlePredict = async () => {
-    const gender = selection.gender ?? 'Male';
+    const gender = 'Male';
     const base = predictSize(height, weight, gender);
 
     if (!photoUrl) {

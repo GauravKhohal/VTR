@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { useApp } from '../context/AppContext';
 import { answerFashionQuery } from '../ai/fashionAssistant';
 
 interface Message {
@@ -8,7 +7,6 @@ interface Message {
 }
 
 export default function FashionAssistantPage() {
-  const { selection } = useApp();
   const [messages, setMessages] = useState<Message[]>([
     { role: 'assistant', text: "Hi! I'm your AI Fashion Assistant. Ask me what to wear for any occasion." },
   ]);
@@ -18,7 +16,7 @@ export default function FashionAssistantPage() {
     e.preventDefault();
     if (!input.trim()) return;
     const userMsg: Message = { role: 'user', text: input };
-    const reply = answerFashionQuery(input, selection.gender);
+    const reply = answerFashionQuery(input, null);
     setMessages((prev) => [...prev, userMsg, { role: 'assistant', text: reply }]);
     setInput('');
   };

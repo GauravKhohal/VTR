@@ -1,3 +1,6 @@
+import { getAuthToken } from '../context/AuthContext';
+import { AuthRequiredError, InsufficientCreditsError } from '../lib/errors';
+
 // VITE_API_BASE must be set at deploy time (Vite env vars are baked in at
 // build time, not read at runtime) — falls back to localhost for local dev.
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:5500';
@@ -36,16 +39,23 @@ export async function requestFashnTryOn(
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   try {
+    const token = getAuthToken();
     const res = await fetch(`${API_BASE}/api/tryon-fashn`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
       body: JSON.stringify({ personImage, garmentImage, category }),
       signal: controller.signal,
     });
     const json = await res.json();
+    if (res.status === 401) throw new AuthRequiredError(json.error || 'Please log in to try on items.');
+    if (res.status === 402) throw new InsufficientCreditsError(json.error || 'No credits remaining.');
     if (!res.ok) throw new Error(json.error || 'Fashn.ai try-on failed.');
     return resolveResultUrl(json.resultUrl as string);
   } catch (err) {
+    if (err instanceof AuthRequiredError || err instanceof InsufficientCreditsError) throw err;
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw new Error('Fashn.ai timed out. Try again in a moment.');
     }
