@@ -203,11 +203,21 @@ const razorpay = process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET
   ? new Razorpay({ key_id: process.env.RAZORPAY_KEY_ID, key_secret: process.env.RAZORPAY_KEY_SECRET })
   : null;
 
+// Dev-only bypass — lets testing exercise the real Fashn.ai try-on without
+// needing a Razorpay purchase for every attempt. Never set this in a
+// deployed environment — logged loudly on boot so it's hard to leave on by
+// accident, same pattern as OTP_DEV_BYPASS above.
+const creditCheckDevBypass = process.env.CREDIT_CHECK_DEV_BYPASS === 'true';
+if (creditCheckDevBypass) {
+  console.warn('[credits] CREDIT_CHECK_DEV_BYPASS is ON — /api/tryon-fashn will not require or spend credits. Do not use in production.');
+}
+
 // A single conditional UPDATE is atomic at the row level in Postgres — two
 // concurrent requests from the same user can't both succeed off the same
 // last credit, since the second UPDATE re-evaluates credits_remaining > 0
 // against the value the first one already wrote.
 async function requireCredit(req, res, next) {
+  if (creditCheckDevBypass) return next();
   try {
     const { rows } = await db.query(
       `UPDATE users SET credits_remaining = credits_remaining - 1
@@ -490,11 +500,12 @@ app.post('/api/tryon-fashn', requireAuth, requireCredit, async (req, res) => {
   if (!personImage || !garmentImage) {
     // Bad request before any Fashn.ai call was attempted — refund the credit
     // requireCredit already debited, since nothing was actually generated.
-    await db.query('UPDATE users SET credits_remaining = credits_remaining + 1 WHERE id = $1', [req.userId]);
+    // (Skipped under the dev bypass, since nothing was debited to begin with.)
+    if (!creditCheckDevBypass) await db.query('UPDATE users SET credits_remaining = credits_remaining + 1 WHERE id = $1', [req.userId]);
     return res.status(400).json({ error: 'personImage and garmentImage are required' });
   }
   if (!process.env.FASHN_API_KEY) {
-    await db.query('UPDATE users SET credits_remaining = credits_remaining + 1 WHERE id = $1', [req.userId]);
+    if (!creditCheckDevBypass) await db.query('UPDATE users SET credits_remaining = credits_remaining + 1 WHERE id = $1', [req.userId]);
     return res.status(503).json({
       error: 'Fashn.ai try-on needs an API key configured on the server (add FASHN_API_KEY to server/.env and restart).',
     });
@@ -558,10 +569,13 @@ app.post('/api/tryon-fashn', requireAuth, requireCredit, async (req, res) => {
     console.error('[tryon-fashn] failed:', err);
     // The generation didn't produce a result — refund the credit requireCredit
     // debited up front, since the customer shouldn't pay for a failed attempt.
-    try {
-      await db.query('UPDATE users SET credits_remaining = credits_remaining + 1 WHERE id = $1', [req.userId]);
-    } catch (refundErr) {
-      console.error('[tryon-fashn] credit refund failed:', refundErr);
+    // (Skipped under the dev bypass, since nothing was debited to begin with.)
+    if (!creditCheckDevBypass) {
+      try {
+        await db.query('UPDATE users SET credits_remaining = credits_remaining + 1 WHERE id = $1', [req.userId]);
+      } catch (refundErr) {
+        console.error('[tryon-fashn] credit refund failed:', refundErr);
+      }
     }
     res.status(502).json({ error: err.message || 'Fashn.ai try-on failed.' });
   }
